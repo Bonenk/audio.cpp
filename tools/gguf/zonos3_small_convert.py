@@ -33,6 +33,10 @@ Examples (run from the repository root):
         --out-dir models/ZONOS3-Small-GGUF --model-spec model_specs/zonos3_small.json
     python tools/gguf/zonos3_small_convert.py --artifact ZONOS3-Small/zonos3 \\
         --out-dir models/ZONOS3-Small-GGUF --only backbone --experts q4_0 --model-spec model_specs/zonos3_small.json
+    # Full-expert K-quant: up/gate input rows are zero-padded from 640 to a 256-wide Q4_K block.
+    python tools/gguf/zonos3_small_convert.py --artifact ZONOS3-Small/zonos3 \\
+        --out-dir models/ZONOS3-Small-GGUF --only backbone --experts q4_k --dense bf16 \\
+        --model-spec model_specs/zonos3_small.json
     # first 8 layers only, for parity debugging
     python tools/gguf/zonos3_small_convert.py --artifact ZONOS3-Small/zonos3 \\
         --out-dir /tmp/ZONOS3-Small-GGUF-L8 --only backbone --max-layers 8
@@ -47,6 +51,7 @@ place, so the model is never held in memory. q8 expert sources are dequantized
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import math
 import multiprocessing
@@ -84,10 +89,11 @@ GGML_MAX_NAME = 64
 CHUNK_ELEMENTS = 1 << 23  # elements per worker task
 
 DENSE_TYPES = ("q8_0", "f16", "bf16")
-EXPERT_TYPES = ("q8_0", "q4_0", "f16", "bf16")
+EXPERT_TYPES = ("q8_0", "q4_0", "q4_k", "f16", "bf16")
 FILE_TYPES = {
     "q8_0": "MOSTLY_Q8_0",
     "q4_0": "MOSTLY_Q4_0",
+    "q4_k": "MOSTLY_Q4_K_S",
     "f16": "MOSTLY_F16",
     "bf16": "MOSTLY_BF16",
 }
@@ -119,18 +125,34 @@ class SafeTensors:
     def rows(self, name: str, width: int, begin: int, end: int) -> np.ndarray:
         """Rows [begin, end) of tensor `name` flattened to [-1, width], in the source dtype."""
         if self._fd < 0:
-            self._fd = os.open(self.path, os.O_RDONLY)
+            self._fd = os.open(self.path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
         info = self.header[name]
         dtype = np.dtype(SOURCE_DTYPES[info["dtype"]])
         row = width * dtype.itemsize
         offset = self.base + info["data_offsets"][0] + begin * row
         data = bytearray((end - begin) * row)
         view = memoryview(data)
-        while view:
-            n = os.preadv(self._fd, [view], offset)
-            if n == 0:
-                raise EOFError(f"{self.path}: truncated tensor {name}")
-            view, offset = view[n:], offset + n
+        if hasattr(os, "preadv"):
+            while view:
+                n = os.preadv(self._fd, [view], offset)
+                if n == 0:
+                    raise EOFError(f"{self.path}: truncated tensor {name}")
+                view, offset = view[n:], offset + n
+        elif hasattr(os, "pread"):
+            while view:
+                n = os.pread(self._fd, view.nbytes, offset)
+                if n == 0:
+                    raise EOFError(f"{self.path}: truncated tensor {name}")
+                view, offset = view[n:], offset + n
+        else:
+            # Windows Python without preadv: this process owns its read-only fd.
+            os.lseek(self._fd, offset, os.SEEK_SET)
+            while view:
+                chunk = os.read(self._fd, view.nbytes)
+                if not chunk:
+                    raise EOFError(f"{self.path}: truncated tensor {name}")
+                view[:len(chunk)] = chunk
+                view = view[len(chunk):]
         return np.frombuffer(data, dtype).reshape(end - begin, width)
 
 
@@ -157,9 +179,31 @@ class Rows:
     step: int = 1
     scale: str | None = None
     absolute: bool = False
+    pad_to: int = 0
+    row_indices: tuple[int, ...] = ()
+    expert_ids: tuple[int, ...] = ()
+    expert_stride: int = 0
+    elements: tuple[int, ...] = ()
 
     def read(self, source: SafeTensors, r0: int, r1: int) -> np.ndarray:
-        if self.step == 1 and self.inner == self.outer:
+        if self.elements:
+            # A selected 1-D tensor (one GGUF row whose width is the selected
+            # count). Elements come from scalar rows of the source vector.
+            index = np.asarray(self.elements, dtype=np.int64)
+            lo, hi = int(index.min()), int(index.max()) + 1
+            values = to_f32(source.rows(self.name, 1, lo, hi))[index - lo].reshape(1, -1)
+            return values
+        if self.row_indices:
+            index = np.asarray(self.row_indices[r0:r1], dtype=np.int64)
+            lo, hi = int(index.min()), int(index.max()) + 1
+            index = index - lo
+        elif self.expert_ids:
+            r = np.arange(r0, r1, dtype=np.int64)
+            ids = np.asarray(self.expert_ids, dtype=np.int64)
+            index = ids[r // self.inner] * self.expert_stride + self.offset + self.step * (r % self.inner)
+            lo, hi = int(index.min()), int(index.max()) + 1
+            index = index - lo
+        elif self.step == 1 and self.inner == self.outer:
             lo, hi, index = r0 + self.offset, r1 + self.offset, slice(None)
         else:
             r = np.arange(r0, r1)
@@ -171,6 +215,12 @@ class Rows:
             values *= source.rows(self.scale, 1, lo, hi)[index]
         if self.absolute:
             np.abs(values, out=values)
+        if self.pad_to:
+            if self.pad_to < self.width:
+                raise ValueError(f"pad_to {self.pad_to} is narrower than row width {self.width}")
+            padded = np.zeros((values.shape[0], self.pad_to), dtype=np.float32)
+            padded[:, :self.width] = values
+            values = padded
         return values
 
 
@@ -237,11 +287,51 @@ class Artifact:
 # ------------------------------------------------------------------------------------------- writing
 _worker_sources: dict[str, SafeTensors] = {}
 _worker_fd = -1
+_q4k_shim = None
+
+
+def quantize_array(values: np.ndarray, qtype) -> np.ndarray:
+    """Quantize one task; K-quants use the small ggml shim when the wheel lacks one."""
+    if qtype != gguf.GGMLQuantizationType.Q4_K:
+        return np.ascontiguousarray(gguf.quants.quantize(values, qtype))
+    global _q4k_shim
+    if _q4k_shim is None:
+        path = os.environ.get("ZONOS_Q4K_SHIM")
+        if not path:
+            raise RuntimeError("the gguf wheel has no Q4_K quantizer; set ZONOS_Q4K_SHIM to the built "
+                               "ggml_quantize_shim shared library")
+        lib = ctypes.CDLL(path)
+        fn = lib.zonos_quantize_q4_k
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64]
+        fn.restype = ctypes.c_size_t
+        _q4k_shim = fn
+    values = np.ascontiguousarray(values, dtype=np.float32)
+    nrows, ncols = values.shape
+    out = np.empty((nrows, ncols // 256, 144), dtype=np.uint8)
+    written = _q4k_shim(values.ctypes.data, out.ctypes.data, nrows, ncols)
+    if written != out.nbytes:
+        raise RuntimeError(f"Q4_K shim wrote {written} bytes, expected {out.nbytes}")
+    return out.reshape(nrows, -1)
 
 
 def _worker_init(path: str) -> None:
     global _worker_fd
-    _worker_fd = os.open(path, os.O_WRONLY)
+    _worker_fd = os.open(path, os.O_WRONLY | getattr(os, "O_BINARY", 0))
+
+
+def _write_at(fd: int, view: memoryview, offset: int) -> None:
+    view = view.cast("B")
+    if hasattr(os, "pwrite"):
+        while view:
+            written = os.pwrite(fd, view, offset)
+            view, offset = view[written:], offset + written
+    else:
+        # Windows Python (this pool gives each worker its own fd). No concurrent
+        # writes to one fd, so lseek + write is equivalent to pwrite here.
+        os.lseek(fd, offset, os.SEEK_SET)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
 
 
 def _worker_run(task: tuple[Tensor, int, int, int]) -> int:
@@ -249,11 +339,8 @@ def _worker_run(task: tuple[Tensor, int, int, int]) -> int:
     source = _worker_sources.get(tensor.rows.path)
     if source is None:
         source = _worker_sources[tensor.rows.path] = SafeTensors(Path(tensor.rows.path))
-    data = np.ascontiguousarray(gguf.quants.quantize(tensor.rows.read(source, r0, r1), tensor.qtype))
-    view = memoryview(data).cast("B")
-    while view:
-        written = os.pwrite(_worker_fd, view, offset)
-        view, offset = view[written:], offset + written
+    data = quantize_array(tensor.rows.read(source, r0, r1), tensor.qtype)
+    _write_at(_worker_fd, memoryview(data), offset)
     return data.nbytes
 
 
@@ -365,7 +452,8 @@ class Dims:
         return layer >= self.moe_start and self.n_experts > 1
 
 
-def backbone_tensors(art: Artifact, d: Dims, n_layers: int, dense_type, expert_type) -> tuple[list[Tensor], str]:
+def backbone_tensors(art: Artifact, d: Dims, n_layers: int, dense_type, expert_type,
+                     selection: dict[int, tuple[int, ...]] | None = None) -> tuple[list[Tensor], str]:
     F16, F32 = gguf.GGMLQuantizationType.F16, gguf.GGMLQuantizationType.F32
     D, L = d.dim, "lm_dense.safetensors"
     gdn_conv = (2 * d.gdn_qk_heads + d.gdn_v_heads) * d.gdn_head_dim
@@ -395,6 +483,11 @@ def backbone_tensors(art: Artifact, d: Dims, n_layers: int, dense_type, expert_t
     conv_kernel = None
     for layer in range(n_layers):
         b, s = f"blk.{layer}.", f"l{layer}."
+        chosen = selection.get(layer) if selection else None
+        if chosen is not None:
+            if len(chosen) < d.topk or len(chosen) > d.n_experts or len(set(chosen)) != len(chosen) or any(
+                    x < 0 or x >= d.n_experts for x in chosen):
+                raise ValueError(f"layer {layer}: expert selection must contain topk..{d.n_experts} unique ids")
         plain(b + "attn_norm.weight", s + "attn_norm", (D,), F32)
         plain(b + "ffn_norm.weight", s + "ffn_norm", (D,), F32)
         if d.is_gdn(layer):
@@ -422,27 +515,50 @@ def backbone_tensors(art: Artifact, d: Dims, n_layers: int, dense_type, expert_t
         E, H, R = d.n_experts, d.expert_hidden, d.latent
         ffn_in = (R + E, D)
         add(b + "ffn_latent_down.weight", (R, D), dense_type, art.rows(L, s + "ffn_in", ffn_in))
-        add(b + "router.weight", (E, D), F32, art.rows(L, s + "ffn_in", ffn_in, offset=R))
-        plain(b + "router_bias", s + "router_bias", (E,), F32)
+        if chosen is not None:
+            ids = tuple(chosen)
+            add(b + "router.weight", (len(ids), D), F32,
+                art.rows(L, s + "ffn_in", ffn_in, row_indices=tuple(R + x for x in ids)))
+            bias = art.check(L, s + "router_bias", (E,), ("F32",))
+            add(b + "router_bias", (len(ids),), F32,
+                Rows(str(bias.path), s + "router_bias", 1, elements=ids))
+            E = len(ids)
+        else:
+            add(b + "router.weight", (E, D), F32, art.rows(L, s + "ffn_in", ffn_in, offset=R))
+            plain(b + "router_bias", s + "router_bias", (E,), F32)
         plain(b + "ffn_latent_up.weight", s + "latent_up", (D, R), dense_type)
-        for proj, shape, selections in (
-            ("w13", (E, 2 * H, R), (("ffn_up_exps", 0), ("ffn_gate_exps", 1))),
-            ("w2", (E, R, H), (("ffn_down_exps", None),)),
+        for proj, source_shape, selections in (
+            ("w13", (d.n_experts, 2 * H, R), (("ffn_up_exps", 0), ("ffn_gate_exps", 1))),
+            ("w2", (d.n_experts, R, H), (("ffn_down_exps", None),)),
         ):
             name = s + proj
             if source_experts == "q8":
-                art.check(experts, name + ".s", shape[:-1], ("F32",))
-                source = art.check(experts, name + ".q", shape, ("I8",))
-                base = Rows(str(source.path), name + ".q", shape[-1], scale=name + ".s")
+                art.check(experts, name + ".s", source_shape[:-1], ("F32",))
+                source = art.check(experts, name + ".q", source_shape, ("I8",))
+                base = Rows(str(source.path), name + ".q", source_shape[-1], scale=name + ".s")
             else:
-                base = art.rows(experts, name, shape)
+                base = art.rows(experts, name, source_shape)
             for out_name, parity in selections:
                 if parity is None:
-                    add(b + out_name + ".weight", shape, expert_type, base)
+                    if chosen is not None:
+                        # Down is [E, R, H]: one source row is the full 2560-wide
+                        # output row, and there are R rows for each chosen expert.
+                        rows = Rows(base.path, base.name, H, inner=R, scale=base.scale, expert_ids=tuple(chosen),
+                                    expert_stride=R)
+                        add(b + out_name + ".weight", (E, R, H), expert_type, rows)
+                    else:
+                        add(b + out_name + ".weight", (E, R, H), expert_type, base)
                 else:
-                    rows = Rows(base.path, base.name, R, inner=H, outer=2 * H, offset=parity, step=2,
-                                scale=base.scale)
-                    add(b + out_name + ".weight", (E, H, R), expert_type, rows)
+                    block, _ = gguf.GGML_QUANT_SIZES[expert_type]
+                    padded = (R + block - 1) // block * block
+                    if chosen is not None:
+                        rows = Rows(base.path, base.name, R, inner=H, step=2, offset=parity, scale=base.scale,
+                                    pad_to=padded if padded != R else 0, expert_ids=tuple(chosen),
+                                    expert_stride=2 * H)
+                    else:
+                        rows = Rows(base.path, base.name, R, inner=H, outer=2 * H, offset=parity, step=2,
+                                    scale=base.scale, pad_to=padded if padded != R else 0)
+                    add(b + out_name + ".weight", (E, H, padded), expert_type, rows)
 
     def layer_of(name: str) -> int | None:
         match = re.match(r"l(\d+)\.", name)
@@ -455,6 +571,20 @@ def backbone_tensors(art: Artifact, d: Dims, n_layers: int, dense_type, expert_t
     return out, source_experts
 
 
+def load_expert_selection(path: Path) -> dict[int, tuple[int, ...]]:
+    """Read {layer: [expert ids]} or {"layers": {...}} from a calibration selection JSON."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    layers = data.get("layers", data) if isinstance(data, dict) else data
+    out = {}
+    for layer, ids in layers.items():
+        if not str(layer).isdigit():
+            continue
+        out[int(layer)] = tuple(int(x) for x in ids)
+    if not out:
+        raise ValueError(f"{path}: no per-layer expert selection")
+    return out
+
+
 def convert_backbone(args, art: Artifact, out_path: Path) -> None:
     m = art.config["model"]
     d = Dims.from_config(m)
@@ -462,12 +592,15 @@ def convert_backbone(args, art: Artifact, out_path: Path) -> None:
     if not 1 <= n_layers <= d.n_layers:
         raise ValueError(f"--max-layers must be in 1..{d.n_layers}")
     qtype = {k: gguf.GGMLQuantizationType[k.upper()] for k in EXPERT_TYPES}
-    tensors, source_experts = backbone_tensors(art, d, n_layers, qtype[args.dense], qtype[args.experts])
+    selection = load_expert_selection(args.expert_selection) if args.expert_selection else None
+    tensors, source_experts = backbone_tensors(art, d, n_layers, qtype[args.dense], qtype[args.experts], selection)
     tokenizer = (art.root / "tokenizer.json").read_text(encoding="utf-8")
     spec = load_model_spec_json(args.model_spec) if args.model_spec else None
     conv_kernel = next(t.shape[-1] for t in tensors if t.name.endswith("gdn_conv.weight"))
     step, name = int(art.config["step"]), str(art.config["name"])
     label = f"ZONOS3-Small step {step} experts {args.experts} dense {args.dense}"
+    if selection is not None:
+        label += f" pruned {sum(len(v) for v in selection.values())}/{d.n_experts * (d.n_layers - d.moe_start)}"
     if n_layers != d.n_layers:
         label += f" first {n_layers} layers"
 
@@ -723,6 +856,8 @@ def main() -> int:
     parser.add_argument("--only", choices=("backbone", "refcomp", "wave-encoder", "all"), default="all")
     parser.add_argument("--model-spec", help="model_specs/zonos3_small.json to embed in the backbone")
     parser.add_argument("--max-layers", type=int, help="debug: convert only the first N layers")
+    parser.add_argument("--expert-selection", type=Path,
+                        help="JSON {layer: [expert ids]} selecting a per-layer subset; router rows follow the subset")
     parser.add_argument("--threads", type=int, default=os.cpu_count(), help="worker processes")
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()

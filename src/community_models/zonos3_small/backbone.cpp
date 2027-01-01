@@ -18,6 +18,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <fstream>
+#include <iomanip>
 #include <limits>
 #include <new>
 #include <optional>
@@ -36,6 +38,7 @@ constexpr size_t kMaxPrefillBytes = 160u * 1024u * 1024u;
 using core::TensorValue;
 
 struct LayerWeights {
+    int layer = -1;
     bool gdn = false;
     bool moe = false;
     modules::NormWeights attn_norm, ffn_norm;
@@ -76,6 +79,12 @@ struct GraphInputs {
     ggml_tensor * overrides = nullptr;  // F32 [n_embd, N]: the override rows, zeros elsewhere
 };
 
+struct RouteCapture {
+    int layer = 0;
+    ggml_tensor * ids = nullptr;      // I32 [top-k, rows]
+    ggml_tensor * weights = nullptr;  // F32 [top-k, rows]
+};
+
 ggml_tensor * mul_mat_f32(ggml_context * g, ggml_tensor * a, ggml_tensor * b) {
     auto * out = ggml_mul_mat(g, a, b);
     ggml_mul_mat_set_prec(out, GGML_PREC_F32);
@@ -93,6 +102,7 @@ public:
     }
 
     ~Impl() {
+        write_routing_stats();
         graphs_.clear();
         offload_.clear();
     }
@@ -157,11 +167,13 @@ public:
                 auto & graph = offload_graph(T, chunk_head);
                 set_inputs(graph.inputs, T, chunk, chunk_overrides, chunk_mask);
                 graph.prepared->compute(graph.sequence);
+                accumulate_routes(graph.routes);
                 out = graph.logits;
             } else {
                 auto & graph = forward_graph(T, chunk_head);
                 set_inputs(graph.inputs, T, chunk, chunk_overrides, chunk_mask);
                 graph.prepared->compute();
+                accumulate_routes(graph.routes);
                 out = graph.logits;
             }
             position_ += T;
@@ -207,6 +219,7 @@ private:
         Head head = Head::None;
         GraphInputs inputs;
         ggml_tensor * logits = nullptr;
+        std::vector<RouteCapture> routes;
     };
 
     // Expert-cache prefill: a 256-row chunk routes more experts than the per-layer cache holds, so every MoE layer
@@ -220,6 +233,7 @@ private:
         std::unique_ptr<moe::MoePreparedGraph> prepared;
         moe::MoePreparedGraph::SequenceId sequence{0};
         ggml_tensor * logits = nullptr;
+        std::vector<RouteCapture> routes;
     };
 
     // Block AttnRes. A completed block entry enters the bank once: it is stored transposed (sources[i, :, row]) so a
@@ -296,32 +310,133 @@ private:
         return modules::RMSNormModule({w.weight->shape.dims[0], hp_.rms_eps, true, false}).build(ctx, matrix(x), w).tensor;
     }
 
+    void accumulate_routes(const std::vector<RouteCapture> & routes) {
+        if (routes.empty()) return;
+        ggml_backend_synchronize(execution_.backend());
+        const int64_t top_k = routes.front().ids->ne[0];
+        const int64_t rows = routes.front().ids->ne[1];
+        std::vector<int32_t> ids(static_cast<size_t>(top_k * rows));
+        std::vector<float> weights(static_cast<size_t>(top_k * rows));
+        for (const auto & route : routes) {
+            if (route.ids->ne[0] != top_k || route.ids->ne[1] != rows || route.weights->ne[0] != top_k ||
+                route.weights->ne[1] != rows) {
+                throw std::runtime_error("zonos3_small: routing-stat tensor shape changed between layers");
+            }
+            // top-k views the sorted ids with the full 256-expert row stride.
+            // Copy per row instead of assuming a contiguous [top_k, rows] tensor.
+            for (int64_t row = 0; row < rows; ++row) {
+                ggml_backend_tensor_get(route.ids, ids.data() + row * top_k, static_cast<size_t>(row) * route.ids->nb[1],
+                                        static_cast<size_t>(top_k) * sizeof(int32_t));
+                ggml_backend_tensor_get(route.weights, weights.data() + row * top_k,
+                                        static_cast<size_t>(row) * route.weights->nb[1],
+                                        static_cast<size_t>(top_k) * sizeof(float));
+                for (int64_t slot = 0; slot < top_k; ++slot) {
+                    const size_t at = static_cast<size_t>(row * top_k + slot);
+                    const int64_t expert = ids[at];
+                    if (expert < 0 || expert >= hp_.n_expert) {
+                        throw std::runtime_error("zonos3_small: routing stat expert id " + std::to_string(expert) +
+                                                 " out of range at layer " + std::to_string(route.layer) + " row " +
+                                                 std::to_string(row) + " slot " + std::to_string(slot) + " rows " +
+                                                 std::to_string(rows) + " ids[0..3]=" + std::to_string(ids[0]) + "," +
+                                                 std::to_string(ids[1]) + "," + std::to_string(ids[2]) + "," +
+                                                 std::to_string(ids[3]) + " nb1=" + std::to_string(route.ids->nb[1]));
+                    }
+                    const size_t index = static_cast<size_t>(route.layer * hp_.n_expert + expert);
+                    routing_mass_[index] += static_cast<double>(weights[at]);
+                    routing_hits_[index] += 1;
+                }
+            }
+        }
+        routing_tokens_ += static_cast<uint64_t>(rows);
+    }
+
+    void write_routing_stats() const {
+        if (options_.routing_stats_file.empty() || routing_tokens_ == 0) return;
+        std::ofstream out(options_.routing_stats_file, std::ios::binary | std::ios::trunc);
+        if (!out) return;
+        out << std::setprecision(std::numeric_limits<double>::max_digits10);
+        out << "{\"format\":\"zonos3-small-routing-stats-v1\",\"layers\":" << hp_.n_layer
+            << ",\"experts\":" << hp_.n_expert << ",\"top_k\":" << hp_.n_expert_used
+            << ",\"tokens\":" << routing_tokens_ << ",\"mass\":[";
+        for (int layer = 0; layer < hp_.n_layer; ++layer) {
+            if (layer) out << ',';
+            out << '[';
+            for (int expert = 0; expert < hp_.n_expert; ++expert) {
+                if (expert) out << ',';
+                out << routing_mass_[static_cast<size_t>(layer * hp_.n_expert + expert)];
+            }
+            out << ']';
+        }
+        out << "],\"hits\":[";
+        for (int layer = 0; layer < hp_.n_layer; ++layer) {
+            if (layer) out << ',';
+            out << '[';
+            for (int expert = 0; expert < hp_.n_expert; ++expert) {
+                if (expert) out << ',';
+                out << routing_hits_[static_cast<size_t>(layer * hp_.n_expert + expert)];
+            }
+            out << ']';
+        }
+        out << "]}\n";
+    }
+
     void load_weights() {
         const auto & source = *assets_->backbone;
         const int D = hp_.n_embd;
         const int hd = hp_.head_dim;
         const int kd = hp_.gdn_k_heads * hp_.gdn_head_dim;
         const int vd = hp_.gdn_v_heads * hp_.gdn_head_dim;
+        routing_mass_.assign(static_cast<size_t>(hp_.n_layer * hp_.n_expert), 0.0);
+        routing_hits_.assign(static_cast<size_t>(hp_.n_layer * hp_.n_expert), 0);
         if (options_.moe.pin_host_weights && options_.moe.residency != moe::Residency::Staged) {
             throw std::runtime_error("zonos3_small: pinned experts require disk experts");
         }
-        if (options_.moe.residency == moe::Residency::Staged &&
-            (options_.moe.cache_slots < 2 * hp_.n_expert_used || options_.moe.cache_slots > hp_.n_expert)) {
-            throw std::runtime_error("zonos3_small: expert_cache_size must be between " +
-                                     std::to_string(2 * hp_.n_expert_used) + " and " + std::to_string(hp_.n_expert));
-        }
         std::vector<moe::LayerSpec> expert_layers(hp_.n_layer);
+        int64_t min_experts = hp_.n_expert;
         for (int layer = hp_.moe_start_layer; layer < hp_.n_layer; ++layer) {
             const auto prefix = "blk." + std::to_string(layer) + ".";
-            expert_layers[layer] = zonos3::expert_layer(prefix, hp_.n_expert, hp_.n_expert_used,
-                                                        hp_.expert_ff, hp_.expert_latent, consumed_);
+            const auto up = source.require_metadata(prefix + "ffn_up_exps.weight");
+            const auto gate = source.require_metadata(prefix + "ffn_gate_exps.weight");
+            const auto down = source.require_metadata(prefix + "ffn_down_exps.weight");
+            if (up.shape.size() != 3 || gate.shape.size() != 3 || down.shape.size() != 3) {
+                throw std::runtime_error("zonos3_small: expert bank must be 3D in layer " + std::to_string(layer));
+            }
+            const int64_t experts = up.shape[0];
+            if (experts < hp_.n_expert_used || experts > hp_.n_expert) {
+                throw std::runtime_error("zonos3_small: layer " + std::to_string(layer) + " expert count " +
+                                         std::to_string(experts) + " out of range [" +
+                                         std::to_string(hp_.n_expert_used) + ", " + std::to_string(hp_.n_expert) + "]");
+            }
+            const int64_t up_in = up.shape[2];
+            if (up_in < hp_.expert_latent || (up_in != hp_.expert_latent && up_in % 256 != 0)) {
+                throw std::runtime_error("zonos3_small: layer " + std::to_string(layer) + " expert up/gate input width " +
+                                         std::to_string(up_in) + " must equal " + std::to_string(hp_.expert_latent) +
+                                         " or be a multiple of 256 at least that large");
+            }
+            if (up.shape != std::vector<int64_t>{experts, hp_.expert_ff, up_in} ||
+                gate.shape != up.shape ||
+                down.shape != std::vector<int64_t>{experts, hp_.expert_latent, hp_.expert_ff}) {
+                throw std::runtime_error("zonos3_small: expert bank shape mismatch in layer " + std::to_string(layer));
+            }
+            min_experts = std::min<int64_t>(min_experts, experts);
+            expert_layers[layer] = zonos3::expert_layer(prefix, experts, hp_.n_expert_used, hp_.expert_ff,
+                                                        hp_.expert_latent, consumed_, up_in);
+        }
+        auto moe_options = options_.moe;
+        if (moe_options.residency == moe::Residency::Staged) {
+            const int64_t required = 2 * hp_.n_expert_used;
+            if (min_experts < required || moe_options.cache_slots < required) {
+                throw std::runtime_error("zonos3_small: staged mode requires at least " + std::to_string(required) +
+                                         " experts per layer and as many expert cache slots");
+            }
+            moe_options.cache_slots = std::min(moe_options.cache_slots, min_experts);
         }
         stores_ = std::make_unique<core::MatmulWeightStore>(execution_, "zonos3_small.backbone.weights",
             16 * 1024 * 1024, core::MatmulWeightStore::Repack::Quantized);
         auto & plain = stores_->plain();
         auto & expert_weights = moe::select_expert_weight_store(
             *stores_, source, options_.moe, options_.repack_experts, expert_layers, kPrefillChunk);
-        resources_ = std::make_unique<moe::MoeEngine>(execution_, expert_weights, source, options_.moe,
+        resources_ = std::make_unique<moe::MoeEngine>(execution_, expert_weights, source, moe_options,
                                                       "zonos3_small.backbone.experts", 16 * 1024 * 1024);
         auto native = [&](const std::string & name, std::vector<int64_t> shape) {
             consumed_.insert(name);
@@ -348,12 +463,15 @@ private:
         attnres_q_ = f32("attnres_q.weight", {queries(), D});
         output_norm_ = norm("output_norm", D);
         output_audio_ = projection("output", static_cast<int64_t>(hp_.audio_vocab) * hp_.n_codebooks, D);
-        output_text_ = projection("output_text", hp_.text_vocab, D);
+        if (source.has_tensor("output_text.weight")) {
+            output_text_ = projection("output_text", hp_.text_vocab, D);
+        }
         int attention_layers = 0;
         int gdn_layers = 0;
         for (int layer = 0; layer < hp_.n_layer; ++layer) {
             const std::string p = "blk." + std::to_string(layer) + ".";
             LayerWeights w;
+            w.layer = layer;
             w.attn_norm = norm(p + "attn_norm", D);
             w.ffn_norm = norm(p + "ffn_norm", D);
             w.gdn = hp_.is_gdn(layer);
@@ -551,8 +669,13 @@ private:
     }
 
     ggml_tensor * moe(moe::MoePreparedGraph & graph, core::ModuleBuildContext & ctx, ggml_tensor * input,
-                      const LayerWeights & w) {
+                      const LayerWeights & w, std::vector<RouteCapture> * routes = nullptr) {
         const auto routing = route(ctx, w, input);
+        if (routes) {
+            ggml_set_output(routing.ids);
+            ggml_set_output(routing.weights);
+            routes->push_back(RouteCapture{w.layer, routing.ids, routing.weights});
+        }
         auto * latent = linear(ctx, input, w.latent_down);
         auto * routed = resources_->build(graph, w.expert, latent, &routing);
         return linear(ctx, routed, w.latent_up);
@@ -564,6 +687,9 @@ private:
         auto * last = rows == 1 ? mixed
             : ggml_view_2d(g, mixed, hp_.n_embd, 1, mixed->nb[1], static_cast<size_t>(rows - 1) * mixed->nb[1]);
         auto * h = rms_weighted(ctx, last, output_norm_);
+        if (head == Head::Text && !output_text_.weight.tensor) {
+            throw std::runtime_error("zonos3_small: backbone GGUF omits output_text.weight (TTS-only model; text/ASR head unavailable)");
+        }
         auto * logits = mul_mat_f32(g, (head == Head::Audio ? output_audio_ : output_text_).weight.tensor, h);
         return ggml_scale(g, ggml_tanh(g, ggml_scale(g, logits, 1.0f / hp_.logit_softcap)), hp_.logit_softcap);
     }
@@ -600,7 +726,7 @@ private:
             const auto & w = layers_[static_cast<size_t>(layer)];
             auto * input = rms_weighted(ctx, bank.mix(x, 2 * layer), w.attn_norm);
             auto * mixer = w.gdn ? gated_delta_net(ctx, graph, w, input, rows) : attention(ctx, graph, w, input, out->inputs, rows);
-            if (head == Head::None && layer + 1 == hp_.n_layer) break;  // only the states matter
+            if (head == Head::None && layer + 1 == hp_.n_layer && options_.routing_stats_file.empty()) break;
             ggml_tensor * partial = mixer;
             if (starts_block(layer)) {
                 bank.append(graph, x);
@@ -608,7 +734,20 @@ private:
                 partial = ggml_add(g, x, mixer);
             }
             input = rms_weighted(ctx, bank.mix(partial, 2 * layer + 1), w.ffn_norm);
-            x = ggml_add(g, partial, w.moe ? moe(*out->prepared, ctx, input, w) : dense_ffn(ctx, w, input));
+            x = ggml_add(g, partial, w.moe ? moe(*out->prepared, ctx, input, w,
+                                               options_.routing_stats_file.empty() ? nullptr : &out->routes)
+                                           : dense_ffn(ctx, w, input));
+        }
+        // The router ids are views with a 256-column stride and their graph buffers
+        // are recycled after the expert op. Keep contiguous, output-marked copies
+        // so the post-compute calibration reader sees the values.
+        for (auto & route : out->routes) {
+            route.ids = ggml_cont(g, route.ids);
+            route.weights = ggml_cont(g, route.weights);
+            ggml_set_output(route.ids);
+            ggml_set_output(route.weights);
+            ggml_build_forward_expand(graph, route.ids);
+            ggml_build_forward_expand(graph, route.weights);
         }
         if (head != Head::None) {
             out->logits = head_logits(ctx, bank.mix(x, 2 * hp_.n_layer), rows, head);
@@ -660,7 +799,7 @@ private:
             bank.restart();
             auto * input = rms_weighted(ctx, bank.mix(residual, 2 * layer), w.attn_norm);
             auto * mixer = w.gdn ? gated_delta_net(ctx, graph, w, input, T) : attention(ctx, graph, w, input, out->inputs, T);
-            if (head == Head::None && layer + 1 == hp_.n_layer) break;
+            if (head == Head::None && layer + 1 == hp_.n_layer && options_.routing_stats_file.empty()) break;
             ggml_tensor * hh = mixer;
             if (starts_block(layer)) {
                 bank.append(graph, residual);
@@ -674,6 +813,11 @@ private:
             }
             ggml_build_forward_expand(graph, ggml_cpy(g, hh, partial));
             const auto routing = route(ctx, w, input);
+            if (!options_.routing_stats_file.empty()) {
+                ggml_set_output(routing.ids);
+                ggml_set_output(routing.weights);
+                out->routes.push_back(RouteCapture{w.layer, routing.ids, routing.weights});
+            }
             auto * down = linear(ctx, input, w.latent_down);
             const auto call = resources_->add_call(w.expert, {T, latent, latent, 32, GGML_TYPE_I32}, out->workspace);
             resources_->build_inputs(call, *out->prepared, id, down, &routing);
@@ -760,6 +904,9 @@ private:
     std::vector<ggml_tensor *> keys_, values_, gdn_states_, gdn_history_;
     ggml_tensor * bank_sources_ = nullptr;  // F32 [bank entries, n_embd, chunk rows], entries transposed
     ggml_tensor * bank_scores_ = nullptr;   // F32 [queries, bank entries, chunk rows]
+    std::vector<double> routing_mass_;
+    std::vector<uint64_t> routing_hits_;
+    uint64_t routing_tokens_ = 0;
     std::vector<std::unique_ptr<ForwardGraph>> graphs_;
     std::vector<std::unique_ptr<OffloadGraph>> offload_;
 };

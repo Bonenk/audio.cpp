@@ -5,6 +5,7 @@
 #include "engine/framework/moe_engine/moe_engine.h"
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <vector>
 
@@ -23,6 +24,8 @@ struct BackboneOptions {
     bool repack_experts = true;
     // Keep one in-memory CPU prefill for repeated voice-cloning prompts.
     bool reuse_prefill = false;
+    // Optional per-layer routed-expert mass and hit counts for Hindi/English calibration.
+    std::filesystem::path routing_stats_file;
 };
 
 // The ZONOS3-Small backbone: 48 GDN / global-attention layers with Block AttnRes, a dense layer 0 and a 256-expert

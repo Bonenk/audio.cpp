@@ -196,6 +196,10 @@ Session::Session(runtime::TaskSpec task, const runtime::SessionOptions & options
         backbone.reuse_prefill = runtime::parse_bool_option(*value, "zonos3_small.reuse_prefill") &&
                                  task.task == runtime::VoiceTaskKind::VoiceCloning;
     }
+    if (const auto value = runtime::find_option(session, {"zonos3_small.routing_stats_file"})) {
+        if (value->empty()) throw std::runtime_error("zonos3_small.routing_stats_file must not be empty");
+        backbone.routing_stats_file = *value;
+    }
     const auto slots = runtime::parse_i64_option(session, {"zonos3_small.voice_cache_slots"}).value_or(4);
     if (slots < 0) throw std::runtime_error("zonos3_small.voice_cache_slots must be >= 0");
     latents_cache_.set_capacity(static_cast<size_t>(slots));

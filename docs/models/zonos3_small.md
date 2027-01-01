@@ -11,7 +11,7 @@ cloning from reference audio, transcription (optionally with speaker labels or p
 | Family | `zonos3_small` |
 | Tasks | `tts`, `clon`, `asr` |
 | Modes | `offline`; `streaming` for `tts` and `clon` |
-| Languages | Multilingual. Tested with `en`, `es`, `ja`. `language` only selects the text normalizer. |
+| Languages | Multilingual. Tested with `en`, `es`, `ja`; Hindi TTS, ASR and prompted translation are covered by the [Hindi dubbing example](../../examples/zonos3_small_hindi_dubbing/README.md). `language` only selects the text normalizer; use `auto` for Hindi. |
 | Default package | `zonos3_small_q8_0` |
 | Output | 44.1 kHz mono |
 
@@ -45,6 +45,34 @@ Pass the backbone file as `--model`; the other files are found next to it. The b
 
 For a smaller download, replace the package ID with `zonos3_small_q4_0` and use `backbone-q4_0.gguf` below.
 In the [original measurements](../reports/zonos3_small_validation.md), a resident Q8_0 session used 61–64 GiB of VRAM on an H100. Q4_0 used about 36 GiB. Staging experts reduced VRAM use at the cost of slower decoding.
+
+### GSQ-RCO tiers, Q4_K and per-layer pruning
+
+The backbone can read the GSQ-RCO layout used by
+[`jikadafu/ZONOS3-Small-GSQ-RCO-GGUF`](https://huggingface.co/jikadafu/ZONOS3-Small-GSQ-RCO-GGUF):
+
+- Each MoE layer may have a different expert count, from `n_expert_used` (8) up to 256. Router weight and bias rows
+  have the same count as that layer's expert banks.
+- The checkpoint's expert latent is 640. For K-quant block alignment the up/gate banks may be zero-padded to 768 in
+  their input dimension; down still projects to 640. The plain checkpoint layout (both banks 640 wide) also works.
+- `output_text.weight` may be absent in a TTS-only backbone. Such files support `tts` and `clon`; `asr` reports that
+  the text head is unavailable. Files with a full text head, such as the tiers below, support all tasks.
+
+The upstream 16 GB and 24 GB GSQ-RCO files and their `zac-keep2.gguf` decoder work unchanged. To make a quantized
+Hi-En tier, keep all 256 experts or select a subset per layer with `--expert-selection`; the converter copies the
+selected router rows and expert banks, so the compact tier needs no remapping at load time.
+
+| Tier built and measured here | Layout | Backbone | Task coverage |
+|---|---|---:|---|
+| Full-expert Hi-En Q4_K | 12,032 Q4_K experts, BF16 dense/head/embeddings, F32 routers, full `zac.gguf` | 38.87 GiB | ASR, translation, TTS/cloning |
+| Hi-En 24 GB pruned Q4_K | 7,500 Q4_K experts (117–234 per layer), same dense precision, compact `zac-keep2.gguf` | 25.60 GiB | ASR, translation, TTS/cloning |
+
+The full tier was quantized from the artifact's Q8 expert banks and BF16 dense tensors. "Full-expert" means all
+12,032 experts are retained; it was not quantized from the unshipped BF16 expert copy. The compact tier's per-layer
+quotas are derived from routing on a balanced Hindi/English spoken set (see `analysis/README.md` and `README.md` in
+the calibration directory of the working tree, if present). Both tiers embed their complete spec. The compact Q4_K
+tier is larger than 24 GiB as a file: budget for roughly ten CPU-offloaded MoE layers on a 24 GB card and 64 GB system
+RAM (27 GB was enough on the 16 GB test host). The name denotes its target class, not a zero-offload VRAM footprint.
 
 ## Quick Start
 
@@ -144,7 +172,12 @@ up to 600 s in one prompt. Transcripts are decoded greedily unless `temperature`
 | `zonos3_small.exec_plan` | JSON | `{}` | Placement of the wave encoder (`wave_encoder`) and reference compressor (`refcomp`): `impl` is `ggml`, and `backend` is `cpu` (the default) or the session backend. For a CUDA session, use `{"wave_encoder":{"backend":"cuda"},"refcomp":{"backend":"cuda"}}` to speed up long recordings at the cost of about 1 GiB more VRAM. |
 | `zonos3_small.voice_cache_slots` | `int` | `4` | Clips whose latents a session keeps; 0 disables the cache. |
 | `zonos3_small.reuse_prefill` | `bool` | `false` | Keep one exact cloning prefill in CPU memory for repeated requests in the same session. |
+| `zonos3_small.routing_stats_file` | path | - | Write per-layer expert routing mass and hit counts as JSON when the session closes. Useful for mixed-precision selection; adds route outputs to every MoE layer and is not intended for normal inference. |
 | `zonos3_small.stream_chunk_frames` | `int` 1..64 | `16` | Maximum frames per streamed decoder chunk. |
+
+The routing file records the sum of router weights and the hit count for every expert in every layer, together with
+the token count. Layer 0 is dense and has no routed experts. Counts and masses accumulate over all requests in the
+session, so use one session per dataset/task. ASR, translation and TTS can each be calibrated separately.
 
 The [shared MoE session controls](../usage.md#shared-moe-session-controls) (`moe_disk_experts`,
 `moe_cpu_expert_layers`, ...) apply to the 47 MoE layers. The staged expert cache needs at least 16 slots (twice
@@ -196,8 +229,47 @@ python tools/gguf/zonos3_small_convert.py --artifact ZONOS3-Small/zonos3 \
 The first command writes `refcomp.gguf`, `wave-encoder.gguf` (the encoder's F32 weights and its 44.1 to 44.16 kHz
 resampling kernel) and `backbone-q8_0.gguf`.
 
-`--experts` takes `q8_0`, `q4_0`, `f16` or `bf16`, `--dense` `q8_0`, `f16` or `bf16`. An artifact with only 8-bit
-experts (`lm_experts_q8.safetensors`) is dequantized before re-quantizing.
+`--experts` takes `q8_0`, `q4_0`, `q4_k`, `f16` or `bf16`; `--dense` takes `q8_0`, `f16` or `bf16`. An
+artifact with only 8-bit experts (`lm_experts_q8.safetensors`) is dequantized before re-quantizing. The converter
+zero-pads 640-wide Q4_K expert rows to 768 so they meet K-quant block alignment.
+
+The Python `gguf` wheel can dequantize Q4_K but does not provide its quantizer. Build the small bridge in
+`tools/gguf/ggml_quantize_shim.cpp` against the ggml libraries and point `ZONOS_Q4K_SHIM` at the resulting shared
+library. On Windows, from a Visual Studio developer prompt:
+
+```bat
+cl /nologo /LD /O2 /MD /I external\ggml\include tools\gguf\ggml_quantize_shim.cpp ^
+  /Fe:build\ggml_quantize_shim.dll ^
+  /link build\ggml\src\ggml.lib build\ggml\src\ggml-base.lib build\ggml\src\ggml-cpu.lib
+set ZONOS_Q4K_SHIM=%CD%\build\ggml_quantize_shim.dll
+```
+
+Build the full-expert Q4_K backbone with an artifact that includes `lm_experts_q8.safetensors`; the Q4_K quantizer
+is then applied to each expert row.
+
+```bash
+python tools/gguf/zonos3_small_convert.py --artifact /path/to/zonos3 \
+  --out-dir out-q4k --only backbone --experts q4_k --dense bf16 \
+  --model-spec model_specs/zonos3_small.json
+```
+
+A compact tier additionally takes a selection JSON. Each layer maps to the sorted, zero-based source expert ids to
+keep (at least 8 per MoE layer). The output layer count and router width both shrink to the selection size:
+
+```json
+{"layers": {"1": [0, 3, 7, "..."], "2": [1, 2, "..."], "47": ["..."]}}
+```
+
+```bash
+python tools/gguf/zonos3_small_convert.py --artifact /path/to/zonos3 \
+  --out-dir out-hien-24g --only backbone --experts q4_k --dense bf16 \
+  --model-spec /path/to/compact_spec.json --expert-selection selection.json
+```
+
+The compact spec copies `model_specs/zonos3_small.json` and changes the decoder source to `model:zac-keep2.gguf`;
+the converted file embeds it. Keep `refcomp.gguf`, `wave-encoder.gguf` and the referenced decoder beside the backbone.
+See the [Hi-En dubbing report](../reports/zonos3_small_hien_q4k.md) for the measured selection, hardware and
+validation results.
 
 ## License
 
